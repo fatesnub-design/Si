@@ -38,7 +38,7 @@ ahora = st.sidebar.slider("Simular 'ahora'", t_min, t_max,
 horas_vista = st.sidebar.slider("Horas a mostrar en la gráfica", 12, 96, 36)
 
 i = int((df.fecha_hora <= pd.Timestamp(ahora)).sum() - 1)
-r = alerta.evaluar(df, i)
+r = alerta.estado_actual(df, i)
 
 # ---------- Semáforo ----------
 color = COLORES[r["color"]]
