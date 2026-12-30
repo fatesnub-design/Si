@@ -1,5 +1,13 @@
-"""Paso 2: semáforo de alerta según nivel y velocidad de subida,
+"""Paso 2 (v2): semáforo de alerta según nivel y velocidad de subida,
 con tiempo estimado al desborde. Lee los datos de un CSV.
+
+Cambios respecto a la v1 (probados con los escenarios del modelo HEC-RAS):
+  1) La velocidad de subida NO crea naranja/rojo mientras el nivel esté por
+     debajo de NIVEL_MIN_VELOCIDAD_M (evita falsas alarmas por extrapolar en
+     línea recta una subida que luego se frena).
+  2) Histéresis: un color solo baja si la condición más baja se mantiene
+     MIN_RETARDO_BAJAR_MIN minutos, y el ROJO no baja mientras el nivel
+     siga >= NIVEL_SALIDA_ROJO_M.
 
 Uso:
     python alerta.py                          # usa datos_rio_x.csv
@@ -16,13 +24,18 @@ import pandas as pd
 # ---------------- PARÁMETROS (cámbialos con tus datos reales) ----------------
 NIVEL_DESBORDE_M = 7.20     # desborde actual (septiembre 2026, tras el dragado parcial); en 2025 era 6.20
 NIVEL_AMARILLO_M = 5.50     # vigilancia
-NIVEL_NARANJA_M = 6.35      # preparación
+NIVEL_NARANJA_M = 6.35      # preparación (cerca del NAMO publicado, 6.32 m)
 VENTANA_H = 1.0             # horas usadas para medir la velocidad de subida
 VEL_MIN_SUBIDA = 0.05       # m/h; por debajo se considera "estable"
 VEL_RAPIDA = 0.20           # m/h; subida rápida
 HORAS_ROJO = 2.0            # rojo si el desborde se estima en <= 2 h
 HORAS_NARANJA = 6.0         # naranja si el desborde se estima en <= 6 h
+NIVEL_MIN_VELOCIDAD_M = 5.50    # NUEVO: nivel mínimo para que la velocidad cree naranja/rojo
+NIVEL_SALIDA_ROJO_M = 6.50      # NUEVO: el rojo no baja mientras nivel >= este valor
+MIN_RETARDO_BAJAR_MIN = 60      # NUEVO: minutos que debe sostenerse un color más bajo
 # -----------------------------------------------------------------------------
+
+ORDEN = {"VERDE": 0, "AMARILLO": 1, "NARANJA": 2, "ROJO": 3}
 
 
 def cargar(ruta):
@@ -42,16 +55,17 @@ def velocidad_subida(df, i):
 
 
 def evaluar(df, i):
-    """Evalúa la fila i (el 'ahora') usando solo datos hasta esa fila."""
+    """Color 'bruto' de la fila i (sin histéresis), usando solo datos hasta esa fila."""
     nivel = float(df.nivel_m[i])
     vel = velocidad_subida(df, i)
     horas = None
     if nivel < NIVEL_DESBORDE_M and vel > VEL_MIN_SUBIDA:
         horas = (NIVEL_DESBORDE_M - nivel) / vel   # extrapolación lineal
+    por_velocidad = nivel >= NIVEL_MIN_VELOCIDAD_M   # solo cuenta si el nivel ya es alto
 
-    if nivel >= NIVEL_DESBORDE_M or (horas is not None and horas <= HORAS_ROJO):
+    if nivel >= NIVEL_DESBORDE_M or (por_velocidad and horas is not None and horas <= HORAS_ROJO):
         color = "ROJO"
-    elif nivel >= NIVEL_NARANJA_M or (horas is not None and horas <= HORAS_NARANJA):
+    elif nivel >= NIVEL_NARANJA_M or (por_velocidad and horas is not None and horas <= HORAS_NARANJA):
         color = "NARANJA"
     elif nivel >= NIVEL_AMARILLO_M or vel >= VEL_RAPIDA:
         color = "AMARILLO"
@@ -62,7 +76,34 @@ def evaluar(df, i):
 
 
 def evaluar_serie(df):
-    return pd.DataFrame([evaluar(df, i) for i in range(len(df))])
+    """Evalúa toda la serie aplicando la histéresis (el color solo baja con retardo)."""
+    actual = "VERDE"
+    t_baja = None
+    filas = []
+    for i in range(len(df)):
+        r = evaluar(df, i)
+        bruto = r["color"]
+        if ORDEN[bruto] >= ORDEN[actual]:
+            actual, t_baja = bruto, None
+        elif actual == "ROJO" and r["nivel_m"] >= NIVEL_SALIDA_ROJO_M:
+            t_baja = None                      # el rojo se mantiene mientras el agua siga alta
+        else:
+            if t_baja is None:
+                t_baja = r["fecha_hora"]
+            if (r["fecha_hora"] - t_baja).total_seconds() / 60 >= MIN_RETARDO_BAJAR_MIN:
+                actual, t_baja = bruto, None
+        r["color_bruto"] = bruto
+        r["color"] = actual
+        filas.append(r)
+    return pd.DataFrame(filas)
+
+
+def estado_actual(df, i, horas_atras=72):
+    """Estado en la fila i, con histéresis, usando las últimas `horas_atras` horas."""
+    t = df.fecha_hora[i]
+    sub = df[(df.fecha_hora >= t - pd.Timedelta(hours=horas_atras)) &
+             (df.fecha_hora <= t)].reset_index(drop=True)
+    return evaluar_serie(sub).iloc[-1].to_dict()
 
 
 def texto(r):
